@@ -62,6 +62,10 @@ class PdfService : Service() {
         val action = intent.action
         taskAction = action
         val repair = intent.getBooleanExtra("repair", false)
+        val choice = CompressSettings.resolve(
+            intent.getStringExtra("compress_level") ?: CompressSettings.NONE,
+            intent.getIntExtra("compress_dpi", 180),
+            intent.getIntExtra("compress_quality", 80))
         // Password is never persisted or placed in notification pending intents.
         val password = intent.getStringExtra("password") ?: ""
         intent.removeExtra("password")
@@ -81,7 +85,7 @@ class PdfService : Service() {
             try {
                 when (action) {
                     ANALYZE -> analyze(Uri.parse(intent.getStringExtra("uri")!!), password, repair, taskToken)
-                    EXTRACT -> extract(intent.getStringExtra("selection") ?: "", password, repair, taskToken)
+                    EXTRACT -> extract(intent.getStringExtra("selection") ?: "", password, repair, choice, taskToken)
                     EXPORT -> export(Uri.parse(intent.getStringExtra("uri")!!), taskToken)
                 }
             } catch (e: Exception) {
@@ -101,7 +105,7 @@ class PdfService : Service() {
             } finally {
                 File(cacheDir, "pdf-scratch").deleteRecursively()
                 File(cacheDir, "source.part").delete()
-                File(filesDir, "results").listFiles()?.filter { it.extension == "part" }?.forEach { it.delete() }
+                File(filesDir, "results").listFiles()?.filter { it.extension == "part" || it.name.endsWith(".part.prv") || it.name.endsWith(".part.cmp") || it.name.endsWith(".part.img") }?.forEach { it.delete() }
                 Handler(Looper.getMainLooper()).post {
                     if (wakeLock?.isHeld == true) wakeLock?.release()
                     State.update(this) { it.copy(busy = false, percent = -1) }
@@ -130,7 +134,7 @@ class PdfService : Service() {
         }
     }
 
-    private fun extract(selection: String, password: String, repair: Boolean, t: CancelToken) {
+    private fun extract(selection: String, password: String, repair: Boolean, choice: CompressChoice, t: CancelToken) {
         val s = State.value
         val pages = PageSelection.parse(selection, s.pages)
         val results = File(filesDir, "results").apply { mkdirs() }
@@ -138,14 +142,19 @@ class PdfService : Service() {
         val result = File(results, part.nameWithoutExtension + ".pdf")
         // Keep the previous successful output until the new one commits.
         ensureSpace(results, RESERVE)
-        var warnings = false
+        var outcome = ExtractResult(false, 0, -1, -1)
         withInput(Uri.parse(s.source), t) { input ->
-            progress("整理选中页与资源…", -1)
-            warnings = PdfEngine.extract(input, password, pages, s.pages, part, repair, t) { percent ->
+            progress(when {
+                choice.kind >= 2 -> "整理选中页并压缩图片…"
+                choice.kind == 1 -> "整理选中页并轻度压缩…"
+                else -> "整理选中页与资源…"
+            }, -1)
+            outcome = PdfEngine.extractDetailed(input, password, pages, s.pages, part, repair, t, choice) { percent ->
                 ensureSpace(results, RESERVE)
                 progress("写入新 PDF · ${formatBytes(part.length())}", percent)
             }
         }
+        val warnings = outcome.warnings
         t.check()
         RandomAccessFile(part, "rw").use { it.fd.sync() }
         progress("校验输出页数…", -1)
@@ -153,8 +162,23 @@ class PdfService : Service() {
         t.check()
         check(part.renameTo(result)) { "无法完成文件保存" }
         State.update(this) { it.copy(result = result.absolutePath, outputPages = pages.size,
-            stage = "提取完成 · ${pages.size} 页 · ${formatBytes(result.length())} · 用时 ${(SystemClock.elapsedRealtime() - s.started) / 1000} 秒" + if (warnings) "；文件有修复或结构警告，请打开核对" else "", error = false) }
+            stage = "提取完成 · ${pages.size} 页 · ${formatBytes(s.bytes)} → ${formatBytes(result.length())} · 用时 ${(SystemClock.elapsedRealtime() - s.started) / 1000} 秒" + compressionNote(outcome) + if (warnings) "；文件有修复或结构警告，请打开核对" else "", error = false) }
         results.listFiles()?.filter { it != result }?.forEach { it.delete() }
+    }
+
+    private fun compressionNote(r: ExtractResult): String {
+        val saved = if (r.compression == 1 && r.plainBytes > 0) (r.plainBytes - r.compressedBytes) * 100.0 / r.plainBytes else 0.0
+        val imageNote = if (r.imagesRecompressed + r.imagesSkipped > 0)
+            "；已重压缩 ${r.imagesRecompressed} 张图片，跳过 ${r.imagesSkipped} 张" else ""
+        val structure = when {
+            r.compression == 1 && saved >= 1.0 ->
+                "；结构压缩已生效：比不压缩的 ${formatBytes(r.plainBytes)} 小 ${String.format(java.util.Locale.CHINA, "%.0f", saved)}%"
+            r.compression == 1 || r.compression == 2 ->
+                if (imageNote.isEmpty()) "；轻度压缩已执行，但这份 PDF 基本无法再无损缩小，体积不变是正常的" else ""
+            r.compression == 3 -> "；压缩已生效"
+            else -> ""
+        }
+        return imageNote + structure
     }
 
     private fun export(destination: Uri, t: CancelToken) {

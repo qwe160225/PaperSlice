@@ -18,7 +18,9 @@ if arch != 'host':
 def run(args): subprocess.run([str(x) for x in args], env=env, check=True)
 jbuild = build/'jpeg'; prefix = build/'jpeg-install'
 run([cmake, '-S', root/'third_party/libjpeg-turbo-3.1.0', '-B', jbuild, *base,
-     '-DENABLE_SHARED=OFF', '-DENABLE_STATIC=ON', '-DWITH_TURBOJPEG=OFF', '-DWITH_SIMD=OFF',
+     '-DENABLE_SHARED=OFF', '-DENABLE_STATIC=ON', '-DWITH_TURBOJPEG=OFF',
+     # Android arm64: NEON SIMD ON. Host stays OFF so the build does not require nasm.
+     '-DWITH_SIMD=' + ('ON' if arch != 'host' else 'OFF'),
      '-DCMAKE_INSTALL_PREFIX='+str(prefix)])
 run([cmake, '--build', jbuild, '--target', 'jpeg-static', '-j', '4'])
 (prefix/'include').mkdir(parents=True, exist_ok=True); (prefix/'lib').mkdir(exist_ok=True)

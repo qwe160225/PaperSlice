@@ -25,6 +25,12 @@ class MainActivity : Activity() {
     private lateinit var selection: EditText
     private lateinit var password: EditText
     private lateinit var repair: CheckBox
+    private lateinit var compressGroup: RadioGroup
+    private lateinit var compressDpi: EditText
+    private lateinit var compressQuality: EditText
+    private lateinit var compressWarning: TextView
+    private lateinit var compressCustomRow: LinearLayout
+    private val compressRadios = mutableListOf<RadioButton>()
     private lateinit var selectionHint: TextView
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
@@ -145,6 +151,57 @@ class MainActivity : Activity() {
             text = "尝试修复损坏文件（较慢）"; textSize = 12f; setTextColor(muted)
         }
         pagesCard.addView(repair)
+        val uiPrefs = getSharedPreferences("ui", 0)
+        val savedChoice = CompressSettings.load(uiPrefs)
+        pagesCard.addView(label("压缩方式", 12, green, true), spacing(12, 4))
+        compressGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
+        val levels = listOf(
+            CompressSettings.NONE to "不压缩（默认，保留原始流）",
+            CompressSettings.LOSSLESS to "轻度无损（不改变画面，可能较慢）",
+            CompressSettings.STANDARD to "标准 180 dpi · 质量 80",
+            CompressSettings.SMALLER to "较小 150 dpi · 质量 75",
+            CompressSettings.SMALLEST to "最小/较模糊 100 dpi · 质量 60",
+            CompressSettings.CUSTOM to "自定义"
+        )
+        levels.forEach { (value, title) ->
+            val radio = RadioButton(this).apply {
+                id = View.generateViewId(); text = title; tag = value; textSize = 13f; setTextColor(ink)
+                isChecked = value == savedChoice.level
+                minHeight = dp(40)
+            }
+            compressGroup.addView(radio)
+            compressRadios.add(radio)
+        }
+        pagesCard.addView(compressGroup)
+        compressCustomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        compressDpi = EditText(this).apply {
+            hint = "DPI 72–600"; inputType = InputType.TYPE_CLASS_NUMBER
+            setText(savedChoice.dpi.toString()); textSize = 13f; setTextColor(ink)
+            setHintTextColor(muted)
+        }
+        compressQuality = EditText(this).apply {
+            hint = "质量 10–95"; inputType = InputType.TYPE_CLASS_NUMBER
+            setText(savedChoice.quality.toString()); textSize = 13f; setTextColor(ink)
+            setHintTextColor(muted)
+        }
+        compressCustomRow.addView(compressDpi, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
+        compressCustomRow.addView(compressQuality, LinearLayout.LayoutParams(0, dp(44), 1f))
+        pagesCard.addView(compressCustomRow, spacing(4, 0))
+        compressWarning = label("有损：扫描件文字会略变软", 12, Color.rgb(171, 64, 45))
+        pagesCard.addView(compressWarning, spacing(6, 0))
+        val persist = {
+            CompressSettings.save(uiPrefs, currentCompress())
+            updateCompressHints()
+        }
+        compressGroup.setOnCheckedChangeListener { _, _ -> persist() }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { persist() }
+            override fun afterTextChanged(s: Editable?) {}
+        }
+        compressDpi.addTextChangedListener(watcher)
+        compressQuality.addTextChangedListener(watcher)
+        updateCompressHints()
         pagesCard.addView(read)
         passwordToggle.setOnClickListener { passwordRow.visibility = if (passwordRow.visibility == View.GONE) View.VISIBLE else View.GONE }
 
@@ -178,7 +235,7 @@ class MainActivity : Activity() {
         resultPanel.addView(resultActions)
 
         body.addView(label("轻量处理，为大文件留出空间。", 12, muted), spacing(18, 6))
-        body.addView(label("原画质提取，输出不加密。书签、表单及跨页链接可能无法完整保留；原数字签名不保留。", 11, muted))
+        body.addView(label("默认不压缩。轻度无损只做结构压缩；标准/较小/最小会按设定 DPI 和质量重压扫描图片，文字可能略变软。输出不加密。书签、表单及跨页链接可能无法完整保留；原数字签名不保留。", 11, muted))
         body.addView(label("关于与开源许可", 12, green).apply {
             setPadding(0, dp(14), 0, dp(8)); setOnClickListener { showAbout() }
         })
@@ -207,7 +264,9 @@ class MainActivity : Activity() {
         status.setTextColor(if (s.error) Color.rgb(171, 64, 45) else muted)
         preview.isEnabled = !s.busy && s.pages > 0
         pick.isEnabled = !s.busy; read.isEnabled = !s.busy && s.source.isNotEmpty()
-        selection.isEnabled = !s.busy && s.pages > 0; password.isEnabled = !s.busy; repair.isEnabled = !s.busy
+        selection.isEnabled = !s.busy && s.pages > 0; password.isEnabled = !s.busy
+        repair.isEnabled = !s.busy
+        setCompressEnabled(!s.busy)
         quickButtons.forEach { it.isEnabled = !s.busy && s.pages > 0 }
         progress.visibility = if (s.busy) View.VISIBLE else View.GONE
         progress.isIndeterminate = s.percent < 0
@@ -279,6 +338,9 @@ class MainActivity : Activity() {
     private fun start(action: String, vararg extras: Pair<String, String>) {
         if (State.value.busy) return
         val intent = Intent(this, PdfService::class.java).setAction(action).putExtra("password", password.text.toString()).putExtra("repair", repair.isChecked)
+            .putExtra("compress_level", currentCompress().level)
+            .putExtra("compress_dpi", currentCompress().dpi)
+            .putExtra("compress_quality", currentCompress().quality)
         extras.forEach { intent.putExtra(it.first, it.second) }
         try {
             startForegroundService(intent)
@@ -297,9 +359,32 @@ class MainActivity : Activity() {
         try { startActivity(if (sharing) Intent.createChooser(intent, "分享 PDF") else intent) }
         catch (e: ActivityNotFoundException) { toast("请先安装支持查看 PDF 的应用") }
     }
+
+    private fun selectedCompressLevel(): String {
+        val checked = compressGroup.checkedRadioButtonId
+        if (checked == -1) return CompressSettings.NONE
+        val button = compressGroup.findViewById<RadioButton>(checked)
+        return button?.tag as? String ?: CompressSettings.NONE
+    }
+    private fun currentCompress(): CompressChoice {
+        val dpi = compressDpi.text.toString().toIntOrNull() ?: 180
+        val quality = compressQuality.text.toString().toIntOrNull() ?: 80
+        return CompressSettings.resolve(selectedCompressLevel(), dpi, quality)
+    }
+    private fun updateCompressHints() {
+        val choice = currentCompress()
+        compressCustomRow.visibility = if (choice.level == CompressSettings.CUSTOM) View.VISIBLE else View.GONE
+        compressWarning.visibility = if (choice.isLossy) View.VISIBLE else View.GONE
+    }
+    private fun setCompressEnabled(enabled: Boolean) {
+        compressRadios.forEach { it.isEnabled = enabled }
+        compressDpi.isEnabled = enabled
+        compressQuality.isEnabled = enabled
+    }
+
     private fun showAbout() {
         val text = assets.open("NOTICE.txt").bufferedReader().use { it.readText() }
-        AlertDialog.Builder(this).setTitle("轻页 PDF · QPDF 2.2.0")
+        AlertDialog.Builder(this).setTitle("轻页 PDF · QPDF 3.1.0")
             .setMessage("离线页面提取工具。无需账号，不申请联网或全部文件访问权限。\n\n$text")
             .setPositiveButton("关闭", null).show()
     }

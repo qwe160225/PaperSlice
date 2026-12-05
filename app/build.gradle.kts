@@ -9,8 +9,8 @@ android {
         applicationId = "cn.paperslice.qpdf"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.2.0"
+        versionCode = 31
+        versionName = "3.1.0"
     }
     signingConfigs { getByName("debug") { storeFile = rootProject.file("development/debug.keystore") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

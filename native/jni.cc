@@ -34,19 +34,32 @@ Java_cn_paperslice_app_PdfEngine_countNative(JNIEnv* env, jobject, jbyteArray pa
     catch (std::exception const& e) { fail(env, e.what()); return 0; }
     catch (...) { fail(env, "原生引擎读取失败"); return 0; }
 }
-extern "C" JNIEXPORT jboolean JNICALL
+/** Returns {warnings, compressionMode, compressedBytes, plainBytes, imagesRecompressed, imagesSkipped}. */
+extern "C" JNIEXPORT jlongArray JNICALL
 Java_cn_paperslice_app_PdfEngine_extractNative(JNIEnv* env, jobject, jbyteArray path, jbyteArray pass,
-    jbyteArray selection, jbyteArray output, jint expected, jboolean repair, jobject callback) {
+    jbyteArray selection, jbyteArray output, jint expected, jboolean repair,
+    jint compressKind, jint dpi, jint quality, jobject callback) {
     try {
         auto cls = env->GetObjectClass(callback);
         auto method = env->GetMethodID(cls, "update", "(I)V");
         if (env->ExceptionCheck() || !method) throw JavaFailure();
-        return extract_pages(bytes(env, path), bytes(env, pass), bytes(env, selection), bytes(env, output),
-            expected, repair, [=](int percent) {
+        ExtractStats stats;
+        CompressOptions options;
+        options.kind = compressKind;
+        options.dpi = dpi;
+        options.quality = quality;
+        bool warnings = extract_pages(bytes(env, path), bytes(env, pass), bytes(env, selection), bytes(env, output),
+            expected, repair, options, [=](int percent) {
                 env->CallVoidMethod(callback, method, percent);
                 if (env->ExceptionCheck()) throw JavaFailure();
-            });
-    } catch (JavaFailure const&) { return false; }
-    catch (std::exception const& e) { fail(env, e.what()); return false; }
-    catch (...) { fail(env, "原生引擎提取失败"); return false; }
+            }, &stats);
+        jlong values[6] = {warnings ? 1 : 0, stats.mode, stats.compressed_size, stats.plain_size,
+            stats.images_recompressed, stats.images_skipped};
+        auto result = env->NewLongArray(6);
+        if (!result) throw JavaFailure();
+        env->SetLongArrayRegion(result, 0, 6, values);
+        return result;
+    } catch (JavaFailure const&) { return nullptr; }
+    catch (std::exception const& e) { fail(env, e.what()); return nullptr; }
+    catch (...) { fail(env, "原生引擎提取失败"); return nullptr; }
 }
